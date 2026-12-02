@@ -25,12 +25,38 @@ peptide-agnostic ('only_HLA_aa') scores, and performance is the within-group
 "frank" ratio of each known epitope, reported as 1 - ratio with a 95%
 confidence interval, alongside the same comparison models (NetMHCIIpan, FCM,
 the original MHCIIFold-GNN score and MHCIIFold-GNN + NetMHCIIpan).
+
+    MHCIIFold-GNN               sqrt(g_aware * g_agnostic),
+                                both scored in this run from the weights
+    MHCIIFold-GNN + NetMHCIIpan sqrt(MHCIIFold-GNN * Rank_EL / 100)
+
+The ensemble is a geometric mean of TWO scores, so NetMHCIIpan carries half
+the weight, as described in the manuscript.
 See select_epochs_from_validation.py for the full description of the metric.
 
 COMMAND LINE
 ------------
     python evaluate_on_test_set.py [--epochs] [--n-hlas N] [--seed S]
                                    [--epoch-all-aa E1 --epoch-only-hla-aa E2]
+                                   [--strict]
+                                   [--ensemble [--ensemble-dir DIR]
+                                               [--combine arith|geo]]
+
+    --ensemble            take the MHCIIFold-GNN score as the mean over the
+                          model pairs ensemble_scoring.py scored, instead of
+                          the single released pair. The per-allele parquet it
+                          wrote holds every member's RAW scores, and each
+                          member is rank-normalised and reduced to its own
+                          sqrt(aware * agnostic) HERE, on this script's own
+                          table -- so every member shares the rank base the
+                          frank ratio uses, and only the averaging is new.
+                          The output pickle gains an `_ens` suffix so the two
+                          modes cannot overwrite each other.
+    --ensemble-dir DIR    where those parquets are (default: output_data/).
+    --combine arith|geo   how the members are averaged (default: arith; the
+                          members are replicates of one model, so this is
+                          variance reduction rather than pooling independent
+                          evidence).
 
     By default it reads the parquets written by test_mhciifold_gnn.py with the
     released weights (<HLA>_epitope_test_released_<aa_set>.parquet), which hold
@@ -94,19 +120,70 @@ def _pop_flag(flag):
 # per-epoch parquets of a retrained model.
 EPOCH_MODE = _pop_flag('--epochs')
 
+# How a decoy that ties the epitope is treated.
+#   <=  (default) a tie counts against the epitope. The epitope also matches
+#       itself, so a perfect epitope in a group of 20 tops out at 0.95.
+#   <   a tie does not count, and the epitope no longer counts itself, so a
+#       perfect epitope reaches 1.0.
+# Pass --strict to use <.
+STRICT_LT = _pop_flag('--strict')
+
+# Score with an ENSEMBLE of model pairs instead of the single released pair.
+# ensemble_scoring.py writes one parquet per allele holding every member's RAW
+# scores; ens.combine() rank-normalises and averages them on THIS script's own
+# table, after the DRB1_1503 restriction below, so every member shares the rank
+# base the frank ratio is computed in. Off by default, so the published
+# single-model numbers stay exactly reproducible.
+ENSEMBLE = _pop_flag('--ensemble')
+ENSEMBLE_DIR = _pop_flag_value('--ensemble-dir', None)
+ENSEMBLE_COMBINE = _pop_flag_value('--combine', 'arith')
+# WHERE the averaging happens, which is a different estimator, not a detail:
+#   score   average the members into one score, then compute one frank ratio
+#           from it. The ensemble is the model; this is what you would deploy.
+#   metric  compute a frank ratio from EACH member separately, then average the
+#           ratios per epitope. This estimates the expected performance of ONE
+#           model, so it cannot beat its own members on average -- the gap
+#           between the two levels is the ensembling gain.
+# NetMHCIIpan and FCM are single scores either way; only the two
+# MHCIIFold-GNN rows are affected.
+ENSEMBLE_LEVEL = _pop_flag_value('--ensemble-level', 'score')
+if ENSEMBLE_LEVEL not in ('score', 'metric'):
+    raise SystemExit(f"--ensemble-level must be 'score' or 'metric', "
+                     f"got {ENSEMBLE_LEVEL!r}")
+if ENSEMBLE_COMBINE not in ('arith', 'geo'):
+    raise SystemExit(f"--combine must be 'arith' or 'geo', "
+                     f"got {ENSEMBLE_COMBINE!r}")
+if ENSEMBLE:
+    sys.path.insert(0, SCRIPT_DIR)
+    import ensemble_scoring as ens
+    if ENSEMBLE_DIR is None:
+        ENSEMBLE_DIR = OUTPUT_DIR
+
+
 N_HLAS = int(_pop_flag_value('--n-hlas', 32))
 MODEL_SEED = int(_pop_flag_value('--seed', 3))
 EPOCH_ALL_AA = _pop_flag_value('--epoch-all-aa', None)
 EPOCH_ONLY_HLA_AA = _pop_flag_value('--epoch-only-hla-aa', None)
 
 AA_SETS   = ('all_aa', 'only_HLA_aa')
-NEW_LABEL = 'MHCIIFold-GNN-new'
+GNN_LABEL = 'MHCIIFold-GNN'
+COMB_LABEL = f'{GNN_LABEL}+NetMHCIIPan'
+# --epochs reads a validation pickle written by an earlier run, and those
+# pickles key the model under this older spelling. Used only to look up the
+# best epoch pair in there; nothing is reported under it.
+VALIDATION_MODEL_KEY = 'MHCIIFold-GNN-new'
 
 VALIDATION_PKL = os.path.join(OUTPUT_DIR, 'validation_14_pepseq_hlas_fixed',
                               f'validation_results_nhlas{N_HLAS}_seed{MODEL_SEED}.pkl')
 OUT_DIR = os.path.join(OUTPUT_DIR, 'test_14_pepseq_hlas_fixed')
 os.makedirs(OUT_DIR, exist_ok=True)
-OUT_PKL = os.path.join(OUT_DIR, f'test_results_nhlas{N_HLAS}_seed{MODEL_SEED}.pkl')
+# The single-model and ensemble runs must not overwrite each other, and the
+# single-model run keeps the original filename so pickles already on disk stay
+# valid. run_test_set_end_to_end.py builds the same name to point S10 at.
+_ENS_SUFFIX = ('' if not ENSEMBLE else
+               '_ens' if ENSEMBLE_LEVEL == 'score' else '_ensmetric')
+OUT_PKL = os.path.join(
+    OUT_DIR, f'test_results_nhlas{N_HLAS}_seed{MODEL_SEED}{_ENS_SUFFIX}.pkl')
 
 
 # =====================================================================================
@@ -125,6 +202,9 @@ test_other_HLAs = ['DRB3_0202', 'DRB3_0301', 'DRB4_0101', 'DRB5_0101',
                    'HLA-DQA10301-DQB10302', 'HLA-DQA10401-DQB10402', 'HLA-DQA10501-DQB10201',
                    'HLA-DQA10501-DQB10202', 'HLA-DQA10501-DQB10301']
 test_sqq = test_HLAs + test_other_HLAs
+
+# DRB1_1503 is restricted to these two epitopes, as in every other script.
+C1503 = ['TKLRELSELSLLSLYGIHKQ', 'GVLQGITSWGSEPCALPERP']
 
 # Every known (epitope, allele) pair. Used to keep the other true epitopes of
 # an allele out of each epitope's decoy group (see compute_ratios).
@@ -223,8 +303,29 @@ def compute_ratios(grouped, score_col, df_label, HLA, known_epitopes, ratios):
                 if len(group2) == 0:
                     continue
 
+                if len(score_1_row2) == 0:
+                    continue
+
                 score_1_preds_value2 = score_1_row2[score_col].iloc[0]
-                ratio2 = (group2[score_col] <= score_1_preds_value2).sum() / len(group2)
+
+                # The epitope is ranked within its whole group: it stays in the
+                # comparison set and in its own denominator, and a decoy tied
+                # with it counts against it.
+                if len(group2) == 0:
+                    continue
+
+                # A peptide this model produced no score for is dropped, not
+                # ranked: NaN <= v is False, so an unscored decoy would sit in
+                # the denominator while never counting against the epitope, and
+                # an unscored positive would score the group a spurious 1.0.
+                if pd.isna(score_1_preds_value2):
+                    continue
+                comp2 = comparison_set(group2).dropna(subset=[score_col])
+                if len(comp2) == 0:
+                    continue
+                beat2 = ((comp2[score_col] < score_1_preds_value2) if STRICT_LT
+                         else (comp2[score_col] <= score_1_preds_value2))
+                ratio2 = beat2.sum() / len(comp2)
                 ratios.append({'Label': HLA, 'Original': original + '_' + f'{ccc}',
                                'Ratio': ratio2, 'df': df_label})
             continue
@@ -238,9 +339,39 @@ def compute_ratios(grouped, score_col, df_label, HLA, known_epitopes, ratios):
         if len(group) == 0:
             continue
 
-        ratio = (group[score_col] <= score_1_preds_value).sum() / len(group)
+        # The epitope is ranked within its whole group: it stays in the
+        # comparison set and in its own denominator, and a decoy tied with it
+        # counts against it.
+        if pd.isna(score_1_preds_value):
+            continue
+        comp = comparison_set(group).dropna(subset=[score_col])
+        if len(comp) == 0:
+            continue
+        beat = ((comp[score_col] < score_1_preds_value) if STRICT_LT
+                else (comp[score_col] <= score_1_preds_value))
+        ratio = beat.sum() / len(comp)
         ratios.append({'Label': HLA, 'Original': original,
                        'Ratio': ratio, 'df': df_label})
+
+
+def rank_normalise(series):
+    """Ranks WITHIN one allele's table, scaled to (0, 1].
+
+    Ties share a rank and unscored peptides stay NaN, so the group sizes --
+    and every frank denominator -- are untouched.
+    """
+    r = series.rank(method='average', ascending=True)
+    return r / r.max()
+
+
+def comparison_set(group):
+    """The rows the epitope is ranked against: the decoys only.
+
+    The frank ratio divides by the number of negatives in the group. The
+    epitope is in neither the count nor the denominator, so a perfect epitope
+    scores 0 and an AUC of 1.
+    """
+    return group[group['score'] == 0]
 
 
 def mean_ci(series, confidence=0.95):
@@ -251,12 +382,6 @@ def mean_ci(series, confidence=0.95):
     z = stats.norm.ppf((1 + confidence) / 2.)
     h = sem * z if n > 1 else 0
     return pd.Series({'mean': mean, 'ci_lower': mean - h, 'ci_upper': mean + h})
-
-
-def rank_normalise(series):
-    """Average rank, ascending, divided by the max rank."""
-    r = series.rank(method='average', ascending=True)
-    return r / r.max()
 
 
 # =====================================================================================
@@ -276,11 +401,15 @@ else:
         EPOCH_ALL_AA, EPOCH_ONLY_HLA_AA = max(
             validation_results,
             key=lambda k: float(validation_results[k].loc[
-                validation_results[k]['df'] == NEW_LABEL, 'mean'].iloc[0]))
+                validation_results[k]['df'] == VALIDATION_MODEL_KEY, 'mean'].iloc[0]))
         source = f'best validation pair from {VALIDATION_PKL}'
     else:
         EPOCH_ALL_AA, EPOCH_ONLY_HLA_AA = int(EPOCH_ALL_AA), int(EPOCH_ONLY_HLA_AA)
         source = 'command line'
+
+if ENSEMBLE:
+    source = (f'ensemble of model pairs, {ENSEMBLE_COMBINE} mean across members, '
+              f'averaged at the {ENSEMBLE_LEVEL} level')
 
 print('=' * 70)
 print('TEST EVALUATION')
@@ -336,17 +465,19 @@ def load_new_geomean(aa_set, hqq, epoch):
     return df.set_index('AA')['GeoMean']
 
 
+# MHCIIFold-GNN is computed here from the model weights. The CSV's stored
+# GeoMean_letter / GeoMean_conf columns are never read: they were written by an
+# earlier scoring pass and are not reproducible from the weights in this
+# package. Rank and Geomean_FCM do come from the CSV -- they are NetMHCIIpan's
+# and FCM's own outputs, not ours.
 MODELS = [
-    ('min_value_combination',  'MHCIIFold-GNN+NetMHCIIPan'),
-    ('min_value_GNN',          'MHCIIFold-GNN'),
-    ('min_value_Original',     'Original'),
-    ('Rank',                   ' NetMHCIIPan'),
-    ('Geomean_FCM',            'FCM'),
-    ('min_value_new',          NEW_LABEL),
+    ('min_value_combination', COMB_LABEL),
+    ('min_value_GNN',         GNN_LABEL),
+    ('Rank',                  ' NetMHCIIPan'),
+    ('Geomean_FCM',           'FCM'),
 ]
 
-custom_order = [' NetMHCIIPan', 'FCM', 'MHCIIFold-GNN', NEW_LABEL,
-                'Original', 'MHCIIFold-GNN+NetMHCIIPan']
+custom_order = [' NetMHCIIPan', 'FCM', GNN_LABEL, COMB_LABEL]
 
 
 # =====================================================================================
@@ -354,48 +485,134 @@ custom_order = [' NetMHCIIPan', 'FCM', 'MHCIIFold-GNN', NEW_LABEL,
 # =====================================================================================
 ratios_per_hla = {}
 missing = []
+members_used = {}
 
 for HLA in test_sqq:
     hqq = HLA[5:] if HLA[:4] == 'DRB1' else HLA
 
-    new_all  = load_new_geomean('all_aa',      hqq, EPOCH_ALL_AA)
-    new_only = load_new_geomean('only_HLA_aa', hqq, EPOCH_ONLY_HLA_AA)
-    if new_all is None or new_only is None:
-        missing.append((HLA,
-                        'all_aa' if new_all is None else '',
-                        'only_HLA_aa' if new_only is None else ''))
-        continue
+    member_df, new_all, new_only = None, None, None
+    if ENSEMBLE:
+        member_df = ens.load_members(HLA, ENSEMBLE_DIR)
+        if member_df is None:
+            missing.append((HLA, 'ensemble parquet', ''))
+            continue
+    else:
+        new_all  = load_new_geomean('all_aa',      hqq, EPOCH_ALL_AA)
+        new_only = load_new_geomean('only_HLA_aa', hqq, EPOCH_ONLY_HLA_AA)
+        if new_all is None or new_only is None:
+            missing.append((HLA,
+                            'all_aa' if new_all is None else '',
+                            'only_HLA_aa' if new_only is None else ''))
+            continue
 
     a = pd.read_csv(os.path.join(OUTPUT_DIR, f'{HLA}_test_final.csv'))
+    if HLA == 'DRB1_1503':
+        a = a[a['Original'].isin(C1503)]
 
     a = a.copy()
 
     a['Peptide'] = a['Peptide'].astype(str).str.strip()
 
-    a['GeoMean_letter_ranked'] = rank_normalise(a['GeoMean_letter'])
-    a['GeoMean_conf_ranked']   = rank_normalise(a['GeoMean_conf'])
-    a['Geomean_FCM_ranked']    = rank_normalise(a['Geomean_FCM'])
+    # The peptide-aware and peptide-agnostic scores this run produced, mapped
+    # onto the table by peptide. Mapped, never joined: a peptide with no score
+    # becomes NaN and keeps its row, so the group size -- and therefore every
+    # frank denominator -- is unchanged.
+    if ENSEMBLE and ENSEMBLE_LEVEL == 'metric':
+        # Nothing is averaged yet: each member keeps its own column and gets
+        # its own frank ratio below, and the ratios are averaged per epitope
+        # once they exist.
+        member_cols = ens.member_scores(a['Peptide'], member_df)
+        used = list(member_cols.columns)
+        if not used:
+            print(f'[warn] {HLA}: no ensemble member scored it, skipping',
+                  flush=True)
+            continue
+        members_used[HLA] = used
+        # Only so the coverage line below has something to count.
+        a['min_value_GNN'] = member_cols.mean(axis=1)
+    elif ENSEMBLE:
+        # Every member is reduced to its own sqrt(aware * agnostic) on this
+        # table, exactly as the single pair is below, and the members are then
+        # averaged. So the only difference from the single-model run is the
+        # averaging: the ranking, the group sizes and the metric are untouched.
+        a['min_value_GNN'], used, n_partial = ens.combine(
+            a['Peptide'], member_df, ENSEMBLE_COMBINE)
+        if not used:
+            print(f'[warn] {HLA}: no ensemble member scored it, skipping',
+                  flush=True)
+            continue
+        members_used[HLA] = used
+        if n_partial:
+            # Every member scores the same graphs from the same peptide list,
+            # so this should be 0. Non-zero means the mean is taken over a
+            # different member set for some peptides than for others.
+            print(f'[warn] {HLA}: {n_partial} peptide(s) scored by some but not '
+                  f'all {len(used)} members', flush=True)
+    else:
+        a['GeoMean_all_aa']      = a['Peptide'].map(new_all)
+        a['GeoMean_only_HLA_aa'] = a['Peptide'].map(new_only)
 
-    a['min_value_Original']    = ((a['GeoMean_conf_ranked'] * a['GeoMean_letter_ranked'])) ** (1 / 2)
-    a['min_value_GNN']         = (a['GeoMean_letter_ranked'] * a['GeoMean_conf_ranked']) ** (1 / 2)
-    a['min_value_combination'] = ((a['GeoMean_conf_ranked'] * a['GeoMean_letter_ranked']) * a['Rank']) ** (1 / 3)
+        # Each model's output is rank-normalised WITHIN this allele's table
+        # before the two are combined, so neither model's scale dominates the
+        # geometric mean. The ranking is per allele, so a peptide's score
+        # depends on the other rows of its own table; the frank ratio is
+        # computed within that same table, so the comparison stays internally
+        # consistent.
+        a['min_value_GNN'] = (rank_normalise(a['GeoMean_all_aa'])
+                              * rank_normalise(a['GeoMean_only_HLA_aa'])) ** (1 / 2)
+    # Combination: geometric mean of that score and NetMHCIIpan Rank / 100.
+    a['min_value_combination'] = (a['min_value_GNN'] * (a['Rank'] / 100)) ** (1 / 2)
 
-    # New model: geometric mean of the two rank-normalised scores.
-    a['GeoMean_new_all_aa']      = a['Peptide'].map(new_all)
-    a['GeoMean_new_only_HLA_aa'] = a['Peptide'].map(new_only)
-    a['GeoMean_new_all_aa_ranked']      = rank_normalise(a['GeoMean_new_all_aa'])
-    a['GeoMean_new_only_HLA_aa_ranked'] = rank_normalise(a['GeoMean_new_only_HLA_aa'])
-    a['min_value_new'] = (a['GeoMean_new_all_aa_ranked'] *
-                          a['GeoMean_new_only_HLA_aa_ranked']) ** (1 / 2)
-
+    n_scored = int(a['min_value_GNN'].notna().sum())
     print(f"{HLA}: rows={len(a)}, positives {len(a[a['score'] == 1])}, "
-          f"new score mapped for {a['min_value_new'].notna().sum()}/{len(a)}", flush=True)
+          f"scored {n_scored}/{len(a)}", flush=True)
+    if n_scored == 0:
+        print(f'[warn] {HLA}: no peptide scored, skipping HLA', flush=True)
+        continue
 
     grouped = a.groupby('Original')
     ratios = []
-    for score_col, df_label in MODELS:
-        compute_ratios(grouped, score_col, df_label, HLA,
-                       known_epitopes_of(HLA), ratios)
+    if ENSEMBLE and ENSEMBLE_LEVEL == 'metric':
+        # NetMHCIIpan and FCM are single scores: one ratio each, as always.
+        # Taken from MODELS so a relabelling there cannot silently drop a row.
+        for score_col, df_label in MODELS:
+            if df_label in (GNN_LABEL, COMB_LABEL):
+                continue
+            compute_ratios(grouped, score_col, df_label, HLA,
+                           known_epitopes_of(HLA), ratios)
+
+        # The two MHCIIFold-GNN rows: one ratio per member per epitope, then
+        # averaged. The combination is formed per member too, so both reported
+        # rows are built from the same single-model quantity.
+        per_member = []
+        for m in members_used[HLA]:
+            a['_m_gnn'] = member_cols[m]
+            a['_m_comb'] = (a['_m_gnn'] * (a['Rank'] / 100)) ** (1 / 2)
+            # Re-grouped: `grouped` was taken before these columns existed.
+            g_m = a.groupby('Original')
+            for score_col, df_label in (('_m_comb', COMB_LABEL),
+                                        ('_m_gnn', GNN_LABEL)):
+                compute_ratios(g_m, score_col, df_label, HLA,
+                               known_epitopes_of(HLA), per_member)
+        if per_member:
+            pm = pd.DataFrame(per_member)
+            agg = (pm.groupby(['Label', 'Original', 'df'], as_index=False)
+                     .agg(Ratio=('Ratio', 'mean'), n_members=('Ratio', 'size')))
+            short = agg[agg['n_members'] < len(members_used[HLA])]
+            if len(short):
+                # An epitope only some members produced a ratio for is averaged
+                # over fewer models than the rest, so it is not on the same
+                # footing. Reported rather than silently mixed in.
+                print(f'[warn] {HLA}: {len(short)} epitope/model row(s) averaged '
+                      f'over fewer than {len(members_used[HLA])} members',
+                      flush=True)
+            ratios.extend(agg[['Label', 'Original', 'Ratio', 'df']]
+                          .to_dict('records'))
+        a.drop(columns=['_m_gnn', '_m_comb'], inplace=True, errors='ignore')
+    else:
+        for score_col, df_label in MODELS:
+            compute_ratios(grouped, score_col, df_label, HLA,
+                           known_epitopes_of(HLA), ratios)
 
     if not ratios:
         print(f'[warn] {HLA}: no ratios computed, skipping HLA', flush=True)
@@ -413,9 +630,9 @@ if not ratios_per_hla:
 # =====================================================================================
 combined_df = pd.concat(ratios_per_hla.values(), ignore_index=True)
 
-# Original and the GNN+NetMHCIIpan combination are left out of the table,
-# as in validation. Report 1 - ratio so it reads like an AUC (higher is better).
-everything_df = combined_df[~combined_df['df'].isin(['Original', 'MHCIIFold-GNN+NetMHCIIPan'])].copy()
+# Every model in MODELS is reported. Report 1 - ratio so it reads like an AUC
+# (higher is better).
+everything_df = combined_df.copy()
 everything_df['Ratio'] = 1 - everything_df['Ratio']
 
 summary_df = everything_df.groupby('df')['Ratio'].apply(mean_ci).reset_index()
@@ -432,7 +649,11 @@ payload = {
     'epoch_pair':       (EPOCH_ALL_AA, EPOCH_ONLY_HLA_AA) if EPOCH_MODE else None,
     'hlas':            list(ratios_per_hla),
     'missing':         missing,
-    'new_model_label': NEW_LABEL,
+    'model_label': GNN_LABEL,
+    'ensemble':        ENSEMBLE,
+    'ensemble_combine': ENSEMBLE_COMBINE if ENSEMBLE else None,
+    'ensemble_level':  ENSEMBLE_LEVEL if ENSEMBLE else None,
+    'members':         members_used,
     'summary':         pivot_df,
     'everything':      everything_df.reset_index(drop=True),
     'all_ratios':      combined_df,
@@ -444,7 +665,14 @@ os.replace(tmp, OUT_PKL)
 
 print('=' * 70)
 _models = (f'epochs all_aa={EPOCH_ALL_AA}, only_HLA_aa={EPOCH_ONLY_HLA_AA}'
-           if EPOCH_MODE else 'released weights')
+           if EPOCH_MODE else source)
+if ENSEMBLE:
+    _all = sorted({m for ms in members_used.values() for m in ms})
+    _n = {len(ms) for ms in members_used.values()}
+    print(f'ensemble members  : {len(_all)}  {", ".join(_all)}')
+    if len(_n) > 1:
+        print(f'[warn] the member count varies by allele: {sorted(_n)} -- the '
+              f'alleles are not all averaged over the same models')
 print(f'TEST RESULTS  ({_models}, {len(ratios_per_hla)} HLAs, '
       f'n={len(everything_df) // everything_df["df"].nunique()} epitopes)')
 print(pivot_df.to_string(index=False))

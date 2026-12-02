@@ -1,57 +1,58 @@
 # MHCIIFold-GNN
 
-A graph neural network that predicts peptide binding to MHC class II alleles
-from the **3D structure** of the peptide–MHC complex predicted by AlphaFold3,
-rather than from sequence alone.
+Code and released weights for MHCIIFold-GNN, a graph neural network that scores
+peptide–MHC class II binding from AlphaFold3-predicted structures. The method is
+described in the paper; this file only covers what the code does and how to run it.
 
-Each AlphaFold3 complex is converted into a graph whose nodes are the residues
-of the HLA alpha chain, the HLA beta chain and the peptide:
+## Data Availability
+All the data to run this can be found in this doi and will need to be downloaded and untared to run the code: 10.5281/zenodo.24698571 
 
-| | |
-|---|---|
-| node features | pLDDT (1) · molecule-type one-hot (3) · amino-acid one-hot (20) |
-| edges | residue pairs with any two atoms within 5 Å |
-| edge features | AF3 contact probability · CA–CA distance |
+## Requirements
 
-Peptides longer than 9 residues are cut into overlapping 9mer windows (step 1);
-every window is its own predicted structure. The windows of one peptide are
-concatenated into a single graph, scored per window by a GATv2 network, and
-combined into one peptide-level score by geometric mean.
+Python 3, PyTorch, PyTorch Geometric, pandas, NumPy, SciPy, scikit-learn,
+pyarrow. Biopython only for graph creation. GPU used when available, CPU
+otherwise. Paths resolve relative to the scripts, so they run from any directory.
 
-> **Score polarity:** the network is trained against `1 - y`, so the output is
-> **low for binders** and high for non-binders. Every script here assumes that.
-
-The final MHCIIFold-GNN score is the geometric mean of two models: a
-peptide-aware one (`all_aa`) and a peptide-agnostic one (`only_HLA_aa`, in
-which the peptide residues' amino-acid identity is hidden). Both are released
-in `input_data/`.
-
-## What this repository lets you do
-
-The two trained models are included, so the published test results can be
-reproduced end to end:
+## Quick start
 
 ```bash
-# 1. Score every allele that has a graph pickle in input_data/, with each of
-#    the two released models.
-python test_mhciifold_gnn.py all_aa
-python test_mhciifold_gnn.py only_HLA_aa
-
-# 2. Evaluate.
-python evaluate_on_test_set.py
+python test_mhciifold_gnn.py all_aa        # score with the peptide-aware model
+python test_mhciifold_gnn.py only_HLA_aa   # and the peptide-agnostic one
+python evaluate_on_test_set.py             # combine them, print the summary table
 ```
 
-Step 1 scores whichever `alpha_9mers_<HLA>_epitopes_...pkl` files are in
-`input_data/` — a partial set is fine — and writes one
-`output_data/<HLA>_epitope_test_released_<aa_set>.parquet` per allele. Step 2
-reads them, combines the two models and prints the summary table, naming any
-test allele it found no scores for.
+Step 1 scores every allele with a graph pickle in `input_data/` (a partial set is
+fine) and writes one `output_data/<HLA>_epitope_test_released_<aa_set>.parquet`
+each. Step 2 reads them and writes
+`output_data/test_14_pepseq_hlas_fixed/test_results_nhlas<N>_seed<S>.pkl`.
 
-The code that produced the models is included as well
-(`graph_creation_from_AF3_outputs.py`, `train_mhciifold_gnn.py`,
-`select_epochs_from_validation.py`), but it cannot be re-run here: the
-AlphaFold3 predictions and the training binding data are not part of this
-release. Those scripts are provided so the method can be read and checked.
+## Everything in one run
+
+`run_test_set_end_to_end.py` runs scoring, evaluation and every analysis in a
+temporary sandbox of symlinks; nothing is written into the repository.
+
+```bash
+python run_test_set_end_to_end.py                  # scoring, AUC, S8-S12
+python run_test_set_end_to_end.py --skip-analyses  # scoring + AUC only
+python run_test_set_end_to_end.py --ensemble       # average several model pairs
+```
+
+On SLURM, `run_test_set_end_to_end.sh` wraps it for one GPU node, and
+`submit_pipeline.sh` chains the same work as four jobs:
+
+```bash
+sbatch submit_pipeline.sh <run_name> [--ensemble] [--s12-level score]
+```
+
+| Stage | Script | What it does |
+|---|---|---|
+| 1 | `run_test_set_end_to_end.sh --skip-s11-s12` | scoring, evaluation, S8/S9/S10; one GPU |
+| 2 | `submit_s11_s12.sh` → `score_units_array.sh` | one array task per ablation variant / learning-curve run; `score_unit.py` caches each |
+| 3 | `collect_s11_s12.sh` | builds S11 and S12 from that cache; no GPU |
+| 4 | `merge_logs.sh` | joins stage 1 and stage 3 logs |
+
+`run_analysis.sh` runs a single analysis script in the same sandbox layout.
+`submit_all_analyses.sh` is superseded by `submit_pipeline.sh`.
 
 ## Layout
 
@@ -60,122 +61,147 @@ mhciifold_gnn/
 ├── test_mhciifold_gnn.py                scores peptides with a released model
 ├── evaluate_on_test_set.py              evaluation on the held-out test alleles
 │
-├── graph_creation_from_AF3_outputs.py   AlphaFold3 output -> graph pickle   ─┐
-├── train_mhciifold_gnn.py               training                             ├ reference
-├── select_epochs_from_validation.py     epoch selection                     ─┘
+├── run_test_set_end_to_end.py           the whole pipeline in one run       ─┐
+├── ensemble_scoring.py                  scores several model pairs to average │ driver
+├── manuscript_tables.py                 shared table printer (S8-S12)       ─┘
+│
+├── bootstrap_wilcoxon_from_csv.py       protein-level bootstrap (S8) + permutation (S9)
+├── protein_assignment.py                epitope -> source protein (shared helper)
+├── iptm_vs_labels.py                    AlphaFold3 ipTM vs binding label
+├── orientation_threshold_analysis.py    effect of peptide orientation (S10)
+├── ablation_summary.py                  what each component adds (S11)
+├── ablation_scoring.py                  scores an ablation variant's weights
+├── learning_curve_summary.py            performance vs training size (S12)
+├── nmp_scoring.py                       rebuilt NetMHCIIpan from weights
+├── score_unit.py                        one cached scoring task (stage 2)
+├── lc_defs.py                           panels, seeds and folder names
+│
+├── graph_creation_from_AF3_outputs.py   AlphaFold3 output -> graph pickle   ─┐ reference
+├── train_mhciifold_gnn.py               training                            ─┘
 ├── graph_config.json                    settings for graph creation
 │
 ├── input_data/                          model weights and all input data
 └── output_data/                         per-allele score tables; all outputs
 ```
 
-Paths are resolved relative to the scripts, so they can be run from any
-directory. Every data file is documented column by column in
-[`input_data/README.md`](input_data/README.md) (what the scripts read) and
-[`output_data/README.md`](output_data/README.md) (the per-allele score tables,
-and everything the scripts write).
-
-## How the pieces fit together
-
-The model was built in four stages. The first three produced the released
-weights; only the last two run from this repository.
-
-| Stage | Script | Reads | Writes | Runs here |
-|---|---|---|---|---|
-| 1. Graphs | `graph_creation_from_AF3_outputs.py` | AlphaFold3 `model.cif` + `confidences.json` | one graph pickle per 9mer–MHC complex | no |
-| 2. Training | `train_mhciifold_gnn.py` | training graph pickles and binding data | a checkpoint every 10 epochs | no |
-| 3. Epoch choice | `select_epochs_from_validation.py` | validation scores + `<HLA>_validation_final.csv` | the chosen (all_aa, only_HLA_aa) epoch pair | no |
-| 4. Scoring | `test_mhciifold_gnn.py` | a released model + the per-allele graph pickles + `external_validation_and_test_set.csv` | one parquet of per-peptide scores per allele | **yes** |
-| 5. Evaluation | `evaluate_on_test_set.py` | the test parquets + `<HLA>_test_final.csv` + `known_epitopes_per_allele.csv` | the summary table and per-epitope ratios | **yes** |
-
-Stage 3 is what the released weights already encode: each model is the
-checkpoint at its selected epoch, so no epoch is chosen at scoring time.
-
-`graph_config.json` holds the distance threshold and the output paths stage 1
-uses; nothing else reads it.
-
-### What a run produces
-
-Stage 4 writes `output_data/<HLA>_epitope_test_released_<aa_set>.parquet`, one
-per allele per model, with a `GeoMean` column (the model's score for that
-peptide, low = binder) alongside the peptide, its epitope group and its label.
-
-Stage 5 prints a table of the mean within-group epitope rank, with 95 %
-confidence intervals, for the new model and each comparison model, and saves
-the same table plus the per-epitope rows to
-`output_data/test_14_pepseq_hlas_fixed/test_results_nhlas<N>_seed<S>.pkl`.
+Every data file is documented column by column in
+[`input_data/README.md`](input_data/README.md) and
+[`output_data/README.md`](output_data/README.md). Per-script input lists are in
+[`input_data/required_input_files.txt`](input_data/required_input_files.txt).
 
 ## The scripts
 
 ### `test_mhciifold_gnn.py`
-
 ```
 python test_mhciifold_gnn.py <aa_set> [batch_size]
 ```
-
-Scores every allele that has a graph pickle in `input_data/` and writes one
-parquet each, so a partial set of alleles is fine. `<aa_set>` is `all_aa` or
-`only_HLA_aa` and selects the released model; it must match, because a
-mismatch would not change any feature width and would silently produce
-meaningless scores, so it is checked explicitly. Batch size only affects
-memory, never the scores.
+`<aa_set>` is `all_aa` or `only_HLA_aa` and selects the released model; a
+mismatch is rejected rather than scored. Batch size affects memory only.
 
 ### `evaluate_on_test_set.py`
-
 ```
-python evaluate_on_test_set.py
+python evaluate_on_test_set.py [--ensemble] [--ensemble-level score|metric] [--strict]
+```
+Combines the two models on the held-out test alleles and ranks each true epitope
+against the decoys of its own group. Prints the summary table and writes the
+results pickle. `bootstrap_wilcoxon_from_csv.py`, `ablation_summary.py` and
+`learning_curve_summary.py` use the same comparison set, so all numbers are on
+one scale.
+
+### `ensemble_scoring.py`
+```
+python ensemble_scoring.py --panel 34      # score the test set with every member
+python ensemble_scoring.py --self-check    # verify the two feature builders agree
+```
+A member is a *pair* of checkpoints (peptide-aware + peptide-agnostic); a run
+shipping only one side is reported and dropped. Default members:
+
+| Member | Weights |
+|---|---|
+| `released` | `input_data/peptide_{aware,agnostic}_model_train_weights.pth` |
+| `n34_seed10`…`n34_seed40` | `input_data/learning_curve/gnn_results/<run>/*.pth` |
+
+Seed 50 of panel 34 is in `lc_defs.FAILED_RUNS` and excluded; `--keep-failed`
+overrides for diagnosis. Each member is reduced to its own score on the allele's
+table and the members are averaged, so ranking, group sizes and the metric are
+unchanged. Parquets hold raw scores because rank-normalisation must happen on the
+table being evaluated.
+
+Run it with the rest of the pipeline:
+```bash
+sbatch run_test_set_end_to_end.sh --ensemble
+```
+or by hand after `test_mhciifold_gnn.py` has run for both aa sets:
+```bash
+python ensemble_scoring.py --panel 34
+python evaluate_on_test_set.py --ensemble
+python bootstrap_wilcoxon_from_csv.py --ensemble
+python orientation_threshold_analysis.py --results \
+    output_data/test_14_pepseq_hlas_fixed/test_results_nhlas32_seed3_ens.pkl
 ```
 
-Combines the two models' scores on the held-out test alleles and reports
-performance per epitope. Each true epitope is ranked against the decoy
-peptides of its own group:
+Flags: `--combine arith|geo` (default `arith`); `--ensemble-level score` (default,
+average scores then rank) or `metric` (one AUC per member, then average).
+Each mode writes its own pickle (`..._ens.pkl`, `..._ensmetric.pkl`), so all three
+can sit side by side. The ensemble applies to the headline table, S8, S9 and S10.
+S11 and S12 stay per-variant and per-seed by design.
 
+> `--ensemble-panel` must name the panel the packaged pair came from. The
+> `nhlas32` in the pickle filename is a legacy label, not a record of the
+> training panel.
+
+### `bootstrap_wilcoxon_from_csv.py`
 ```
-ratio = (# peptides in the group scoring at least as well as the true epitope) / (group size)
+python bootstrap_wilcoxon_from_csv.py [--ensemble] [--score-dir DIR]
 ```
+Tables S8 and S9: protein-level bootstrap CIs, and a paired Wilcoxon test
+alongside a protein-level sign-flip permutation test (100,000 permutations,
+two-sided floor `2/(1+1e5)` = 2.00e-5). Also prints the per-model SD of the
+per-epitope AUC. Reads `NetMHCIIpan_eval.fasta`, the `<HLA>_test_final.csv`
+files and the score parquets; it rebuilds the ratios from the CSVs rather than
+reading the results pickle. `--score-dir` defaults to `--csv-dir`.
 
-and `1 - ratio` is reported, so it reads like an AUC (mean and 95 % CI over
-epitopes). Other known true epitopes of the same allele
-(`known_epitopes_per_allele.csv`) are kept out of a group's decoys, and groups
-with more than one positive are split into contiguous stretches first.
-NetMHCIIpan, FCM and the GNN + NetMHCIIpan combination are scored the same way
-for comparison. Nothing is selected here.
+### `protein_assignment.py`
+Shared helper, not run directly. Assigns each epitope to one source protein by
+matching its decoy group against the FASTA candidates.
 
-## Reference code
+### `iptm_vs_labels.py`
+Compares AlphaFold3 ipTM by label and by allele, and against FCM. Reads the ipTM
+pickles, the pLDDT pickles (optional) and the three peptide tables.
 
-These three produced the released models and are included so the method can be
-read and checked. They need the AlphaFold3 predictions and the training
-binding data, which are not part of this release.
+### `orientation_threshold_analysis.py`
+```
+python orientation_threshold_analysis.py [--results PATH]
+```
+Table S10. Keeps only epitopes whose unexpected-orientation fraction is at or
+below each threshold and re-scores. Reads
+`epitope_unexpected_orientation.csv` and the results pickle.
 
-### `graph_creation_from_AF3_outputs.py`
+### `ablation_summary.py`
+```
+python ablation_summary.py [--scores-dir DIR]
+```
+Table S11. Scores every ablation variant exactly as the released model is scored,
+for DRB1, non-DRB1 and all alleles. Reads two checkpoints per variant from
+`input_data/ablation/<version>/` (`..._epoch70_...pth` peptide-aware,
+`epoch300` peptide-agnostic), plus the graph pickles,
+`known_epitopes_per_allele.csv` and the `<HLA>_test_final.csv` files.
+`ablation_scoring.py` holds the per-variant feature configuration.
+`--scores-dir` reads a `score_unit.py` cache instead of loading the models.
 
-Reads AlphaFold3's `model.cif` and `confidences.json` for one 9mer–MHC complex
-and writes the graph as a pickle. HLA residues are kept only if they have an
-atom within 5 Å of the peptide, which keeps the graphs small. Nodes are
-residues, placed at their alpha carbon. Two residues are connected when any
-pair of their atoms is within 5 Å; the edge stores the AF3 contact probability
-and the CA–CA distance, which can therefore exceed 5 Å. The output folders in
-`graph_config.json` are placeholders.
+### `learning_curve_summary.py`
+```
+python learning_curve_summary.py [--gnn-level metric|score]
+```
+Table S12. Scores both sweeps from the checkpoints under
+`input_data/learning_curve/`: one `*.pth` per GNN run folder under
+`gnn_results/`, one `*.pt` per rebuilt-NetMHCIIpan folder under
+`netmhciipan_rebuilt/`. The epoch in each filename is the one its own sweep
+selected. Also reads `input_data/pseudosequence.2023.dat`,
+`output_data/<HLA>_test_final.csv` and `input_data/known_epitopes_per_allele.csv`.
+`--gnn-level metric` (default) is one AUC per seed, averaged; `score` averages the
+seeds' scores before ranking, matching the NetMHCIIpan column. `--gnn-val-dir`,
+`--gnn-results` and `--nmp-root` are retained but unused.
+`nmp_scoring.py` rebuilds NetMHCIIpan from weights; `lc_defs.py` holds the panels,
+seeds, failed runs and folder names and is shared with `score_unit.py`.
 
-### `train_mhciifold_gnn.py`
-
-Training data is in-house PepSeq binding data for 14 DRB1 alleles plus
-NetMHCIIpan 4.3 binding-affinity data for non-DRB1 alleles (DRB3/4/5, DP, DQ);
-how many of the latter are included is the allele-panel sweep axis. Non-binders
-are down-sampled per peptide length to match the binders, and the loss is
-weighted for both class imbalance and data source. A checkpoint is saved every
-10 epochs.
-
-### `select_epochs_from_validation.py`
-
-Model selection: the only place validation labels influence a choice. The
-peptide-aware and peptide-agnostic models need not peak at the same epoch, so
-the epoch is chosen as a pair, sweeping the full 30 × 30 grid on the validation
-alleles with the same per-epitope measure used for the test set. The pair it
-chose is what the released weights are.
-
-## Requirements
-
-Python 3, PyTorch, PyTorch Geometric, pandas, NumPy, SciPy, scikit-learn and
-pyarrow (parquet). Biopython is needed only for graph creation. A GPU is used
-when available; otherwise everything runs on the CPU.

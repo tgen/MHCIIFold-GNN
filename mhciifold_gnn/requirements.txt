@@ -1,0 +1,12 @@
+# MHCIIFold-GNN
+# Install PyTorch and PyTorch Geometric first, following the instructions for
+# your CUDA version at pytorch.org and pytorch-geometric.readthedocs.io.
+torch
+torch-geometric
+numpy
+pandas
+scipy
+scikit-learn
+pyarrow
+# graph creation only
+biopython

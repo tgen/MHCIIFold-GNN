@@ -1,2 +1,6 @@
 .DS_Store
 .Rhistory
+/mhciifold_gnn/input_data/
+/mhciifold_gnn/output_data/
+/mhciifold_gnn/mhciifold_gnn_input.tar.gz
+mhciifold_gnn/mhciifold_gnn_output.tar.gz

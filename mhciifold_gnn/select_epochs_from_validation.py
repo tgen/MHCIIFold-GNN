@@ -43,7 +43,11 @@ background peptides of the same group, and what is recorded is the epitope's
 rank WITHIN its own group:
 
     ratio = (# peptides in the group scoring at least as well as the true
-              epitope) / (group size)
+              epitope) / (size of the group)
+
+The true epitope is ranked within its whole group, so it is counted on both
+sides of the ratio. A decoy tied with it is counted too, so ties count against
+the epitope.
 
 so a small ratio means the true epitope was ranked near the top. `1 - ratio` is
 reported, making it read like an AUC (higher is better). This is computed by
@@ -61,7 +65,9 @@ Two complications handled in compute_ratios():
 The same ratio is computed for the comparison models, so every epoch pair is
 reported alongside the baselines it is being judged against: NetMHCIIpan,
 FCM, the original MHCIIFold-GNN score, and the
-MHCIIFold-GNN + NetMHCIIpan combination (`MODELS` / `custom_order`).
+MHCIIFold-GNN + NetMHCIIpan combination (`MODELS` / `custom_order`), which is
+sqrt(MHCIIFold-GNN * Rank_EL / 100) -- a geometric mean of two scores, not of
+the two GNNs and Rank separately.
 
 COMMAND LINE
 ------------
@@ -245,7 +251,17 @@ def compute_ratios(grouped, score_col, df_label, HLA, known_epitopes, ratios):
                 if len(group2) == 0:
                     continue
 
+                if len(score_1_row2) == 0:
+                    continue
+
                 score_1_preds_value2 = score_1_row2[score_col].iloc[0]
+
+                # The epitope is ranked within its whole group: it stays in the
+                # comparison set and in its own denominator, and a decoy tied
+                # with it counts against it.
+                if len(group2) == 0:
+                    continue
+
                 ratio2 = (group2[score_col] <= score_1_preds_value2).sum() / len(group2)
                 ratios.append({'Label': HLA, 'Original': original + '_' + f'{ccc}',
                                'Ratio': ratio2, 'df': df_label})
@@ -260,6 +276,9 @@ def compute_ratios(grouped, score_col, df_label, HLA, known_epitopes, ratios):
         if len(group) == 0:
             continue
 
+        # The epitope is ranked within its whole group: it stays in the
+        # comparison set and in its own denominator, and a decoy tied with it
+        # counts against it.
         ratio = (group[score_col] <= score_1_preds_value).sum() / len(group)
         ratios.append({'Label': HLA, 'Original': original,
                        'Ratio': ratio, 'df': df_label})
@@ -275,7 +294,7 @@ def mean_ci(series, confidence=0.95):
     return pd.Series({'mean': mean, 'ci_lower': mean - h, 'ci_upper': mean + h})
 
 
-def rank_normalise(series):
+def rank_normalise(series):  # noqa: F811  (kept for the NetMHCIIpan sweep)
     """Average rank, ascending, divided by the max rank."""
     r = series.rank(method='average', ascending=True)
     return r / r.max()
@@ -388,14 +407,12 @@ for HLA in sqq:
 
     a['Peptide'] = a['Peptide'].astype(str).str.strip()
 
-    a['GeoMean_letter_ranked'] = rank_normalise(a['GeoMean_letter'])
-    a['GeoMean_conf_ranked']   = rank_normalise(a['GeoMean_conf'])
-    a['Geomean_FCM_ranked']    = rank_normalise(a['Geomean_FCM'])
-
-    a['min_value_Original']    = ((a['GeoMean_conf_ranked'] * a['GeoMean_letter_ranked'])) ** (1 / 2)
-    # MHCIIFold-GNN score: geometric mean of the letter and conf ranks.
-    a['min_value_GNN']         = (a['GeoMean_letter_ranked'] * a['GeoMean_conf_ranked']) ** (1 / 2)
-    a['min_value_combination'] = ((a['GeoMean_conf_ranked'] * a['GeoMean_letter_ranked']) * a['Rank']) ** (1 / 3)
+    # Raw scale, no rank normalisation before combining.
+    a['min_value_Original']    = (a['GeoMean_conf'] * a['GeoMean_letter']) ** (1 / 2)
+    # MHCIIFold-GNN score: geometric mean of the letter and conf scores.
+    a['min_value_GNN']         = (a['GeoMean_letter'] * a['GeoMean_conf']) ** (1 / 2)
+    # Combination: geometric mean of MHCIIFold-GNN and NetMHCIIpan Rank / 100.
+    a['min_value_combination'] = (a['min_value_GNN'] * (a['Rank'] / 100)) ** (1 / 2)
 
     if a.isna().any().any():
         print(a[a.isna().any(axis=1)])
@@ -486,12 +503,10 @@ for ep_all in EPOCHS:           # epoch of the all_aa parquet
                       f'only_HLA_aa {len(a) - n_un_only}/{len(a)} rows of a '
                       f'(parquet AAs: {len(new_all)} / {len(new_only)})', flush=True)
 
-            a['GeoMean_new_all_aa_ranked']      = rank_normalise(a['GeoMean_new_all_aa'])
-            a['GeoMean_new_only_HLA_aa_ranked'] = rank_normalise(a['GeoMean_new_only_HLA_aa'])
-
-            # Geometric mean of the two new ranks.
-            a['min_value_new'] = (a['GeoMean_new_all_aa_ranked'] *
-                                  a['GeoMean_new_only_HLA_aa_ranked']) ** (1 / 2)
+            # Geometric mean of the two scores on their RAW scale, as everywhere
+            # else: no rank normalisation before combining.
+            a['min_value_new'] = (a['GeoMean_new_all_aa'] *
+                                  a['GeoMean_new_only_HLA_aa']) ** (1 / 2)
 
             grouped = a.groupby('Original')
             ratios = list(base_ratios[HLA])
