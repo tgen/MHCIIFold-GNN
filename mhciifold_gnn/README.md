@@ -5,7 +5,7 @@ peptide–MHC class II binding from AlphaFold3-predicted structures. The method 
 described in the paper; this file only covers what the code does and how to run it.
 
 ## Data Availability
-All the data to run this can be found in this doi and will need to be downloaded and untared to run the code: 10.5281/zenodo.24698571 
+All the data to run this can be found in this doi and will need to be downloaded and untared to run the code: [Zenodo](https://doi.org/10.5281/zenodo.24698571)
 
 ## Requirements
 
