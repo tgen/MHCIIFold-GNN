@@ -2,18 +2,18 @@
 MHCIIFold-GNN -- MULTI-MODEL (SEED ENSEMBLE) SCORING
 ====================================================
 
-The released result is one model pair: the peptide-aware and peptide-agnostic
+The packaged result is one model pair: the peptide-aware and peptide-agnostic
 weights in input_data/. The learning-curve sweep, though, trained the SAME
 architecture several times over at each panel size, one run per seed, and those
 checkpoints ship in input_data/learning_curve/gnn_results/. At the panel this
 module defaults to (34 HLAs -- the largest the GNN has training data for) four
 of the five seeds trained successfully, so five model pairs are available in
-total once the released pair is included.
+total once the packaged pair (seed0) is included.
 
 This module scores the test peptides with EVERY one of those pairs and lets the
 evaluation average them, which takes the seed variance that Table S12 exposes
 out of the headline number instead of leaving the result resting on whichever
-single pair happened to be released.
+single pair happened to be packaged.
 
 WHAT COUNTS AS A MEMBER
 -----------------------
@@ -43,9 +43,9 @@ packaged weights to a panel -- they are loaded from input_data/ by name, and
 the `nhlas32` in the results-pickle filename is a label inherited from the
 retraining-era naming, not a record of the training panel -- so --panel must
 be set to the panel the packaged pair actually came from. It defaults to 34.
---no-released drops the packaged pair, which is also the way to check that
+--no-seed0 drops the packaged pair, which is also the way to check that
 assumption: if the sweep holds a seed-3 run folder for the panel, then
-`--seeds 3,...  --no-released` reproduces the same member set the other way
+`--seeds 3,...  --no-seed0` reproduces the same member set the other way
 round and the two runs should agree.
 
 WHAT THIS WRITES, AND WHY IT IS RAW
@@ -88,12 +88,12 @@ Polarity is unchanged throughout: LOW = binder.
 COMMAND LINE
 ------------
     python ensemble_scoring.py [--panel 34] [--seeds 10,20,30,40]
-                               [--no-released] [--keep-failed]
+                               [--no-seed0] [--keep-failed]
                                [--batch-size 256] [--out-dir DIR]
 
     python ensemble_scoring.py --self-check [--hla DRB1_0101]
 
---self-check rescores the RELEASED member through this module and compares it
+--self-check rescores the packaged member (seed0) through this module and compares it
 against the parquet test_mhciifold_gnn.py wrote for the same allele. The two
 code paths build their features differently (this one via
 ablation_scoring.build_graphs, which also serves the ablation variants), so
@@ -122,19 +122,61 @@ AA_SETS = ('all_aa', 'only_HLA_aa')
 # Column separator in the parquet. '::' cannot occur in a member id or in an
 # aa_set, so <member>::<aa_set> splits unambiguously however a member is named.
 SEP = '::'
+# The augmented arm's name, kept as a module constant for the callers that
+# already import it. parquet_name(arm) is the general form.
 PARQUET_NAME = '{hla}_epitope_test_ensemble.parquet'
 
-RELEASED_ID = 'released'
+# The packaged pair is one member like any other, so it is labelled as a seed
+# rather than as "released": the ensemble then reads as a set of seeds in the
+# logs and in the members column. The .pth file names are unchanged.
+RELEASED_ID = 'seed0'
 RELEASED_WEIGHTS = {
     'all_aa':      'peptide_aware_model_train_weights.pth',
     'only_HLA_aa': 'peptide_agnostic_model_train_weights.pth',
 }
 
+# =====================================================================================
+#   TRAINING ARMS
+# =====================================================================================
+# Two sets of weights, scored by exactly the same code on exactly the same
+# graphs and tables. The arm decides only WHICH checkpoints are loaded and what
+# the outputs are called -- nothing about the metric, the ranking or the group
+# sizes changes between them.
+#
+#   augmented     the packaged pair + the learning-curve seeds of --panel.
+#                 Trained on 14 PepSeq alleles + NetMHCIIpan non-DRB1 alleles.
+#   pepseq_only   the runs under PEPSEQ_ONLY_WEIGHTS_DIR, trained on the 14
+#                 PepSeq alleles alone (train_pepseq_only.py).
+#
+# The parquet name carries the arm so a pepseq_only pass can never overwrite an
+# augmented one: both arms write into the same output_data, and the augmented
+# parquets are what S12's packaged member and S8/S9/S10 read.
+ARM_AUGMENTED = 'augmented'
+ARM_PEPSEQ_ONLY = 'pepseq_only'
+ARMS = (ARM_AUGMENTED, ARM_PEPSEQ_ONLY)
+
+# Written by train_pepseq_only.py as <root>/pepseq_only_<aa_set>_seed<seed>/*.pth
+PEPSEQ_ONLY_WEIGHTS_DIR = os.environ.get(
+    'PEPSEQ_ONLY_WEIGHTS_DIR',
+    os.path.join(SCRIPT_DIR, 'pepseq_only_model_weights'))
+PEPSEQ_RUN_FMT = 'pepseq_only_{aa_set}_seed{seed}'
+
+
+def parquet_name(arm=ARM_AUGMENTED):
+    """The ensemble parquet template for one arm.
+
+    The augmented name is left exactly as it was, so nothing already on disk
+    or already read by another script changes meaning.
+    """
+    if arm == ARM_AUGMENTED:
+        return '{hla}_epitope_test_ensemble.parquet'
+    return '{hla}_epitope_test_ensemble_' + arm + '.parquet'
+
 # The panel the ensemble is taken from: 34 is the largest the GNN has training
 # data for, and the row of Table S12 these runs correspond to.
 DEFAULT_PANEL = 34
 
-# The feature configuration the released models and the learning-curve runs
+# The feature configuration the packaged models and the learning-curve runs
 # were all trained with. ablation_scoring.CFG['baseline'] is the same dict the
 # baseline ablation variant uses, which is what makes its graph builder
 # reusable here.
@@ -184,6 +226,83 @@ def lc_checkpoint(panel, seed, aa_set):
                   f'epochs {sorted(e for _, e in found)}')
 
 
+def pepseq_seeds(weights_root):
+    """Seeds that have a run folder for BOTH aa sets, ascending."""
+    per_aa = {}
+    for aa_set in AA_SETS:
+        found = set()
+        pattern = os.path.join(weights_root,
+                               PEPSEQ_RUN_FMT.format(aa_set=aa_set, seed='*'))
+        stem = PEPSEQ_RUN_FMT.format(aa_set=aa_set, seed='')
+        for d in glob.glob(pattern):
+            tail = os.path.basename(d)[len(stem):]
+            if tail.isdigit():
+                found.add(int(tail))
+        per_aa[aa_set] = found
+    return sorted(set.intersection(*per_aa.values())) if per_aa else []
+
+
+def pepseq_checkpoint(weights_root, seed, aa_set):
+    """(path, epoch) of that run's single checkpoint, or (None, reason).
+
+    Exactly as lc_checkpoint does for the sweep: the epoch comes from the
+    file name, and more than one checkpoint in a folder is an error rather
+    than a guess.
+    """
+    d = os.path.join(weights_root, PEPSEQ_RUN_FMT.format(aa_set=aa_set, seed=seed))
+    found = [(f, int(_EPOCH_RE.search(os.path.basename(f)).group(1)))
+             for f in sorted(glob.glob(os.path.join(d, '*.pth')))
+             if _EPOCH_RE.search(os.path.basename(f))]
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        return None, f'no checkpoint in {d}'
+    return None, (f'{len(found)} checkpoints in {d}: '
+                  + ', '.join(os.path.basename(f) for f, _ in found))
+
+
+def discover_pepseq_members(weights_root=None, seeds=None, verbose=True):
+    """The PepSeq-only arm's members, in the same shape discover_members returns.
+
+    There is no packaged PepSeq-only pair in input_data/, so every member comes
+    from a run folder under `weights_root`. Whatever seeds are present and
+    complete become members, so adding another seed needs no code change.
+    """
+    weights_root = weights_root or PEPSEQ_ONLY_WEIGHTS_DIR
+    if not os.path.isdir(weights_root):
+        raise SystemExit(
+            f'no PepSeq-only weights directory at {weights_root}.\n'
+            f'Train them with train_pepseq_only.py, or point '
+            f'PEPSEQ_ONLY_WEIGHTS_DIR at the folder that holds the\n'
+            f'  {PEPSEQ_RUN_FMT.format(aa_set="<aa_set>", seed="<seed>")}/ run folders.')
+
+    seeds = pepseq_seeds(weights_root) if seeds is None else list(seeds)
+    members, dropped = [], []
+    for seed in seeds:
+        paths, epochs, why = {}, {}, None
+        for aa_set in AA_SETS:
+            ckpt, info = pepseq_checkpoint(weights_root, seed, aa_set)
+            if ckpt is None:
+                why = f'{aa_set}: {info}'
+                break
+            paths[aa_set], epochs[aa_set] = ckpt, info
+        mid = f'pepseq_seed{seed}'
+        if why is None:
+            members.append((mid, paths, epochs))
+        else:
+            dropped.append((mid, why))
+
+    if verbose:
+        print(f'[ens]  arm {ARM_PEPSEQ_ONLY}, weights {weights_root}')
+        print(f'[ens]  seeds {seeds}')
+        for mid, _, epochs in members:
+            ep = ', '.join(f'{aa}={epochs[aa]}' for aa in AA_SETS)
+            print(f'[ens]  member {mid:14s} epochs: {ep}')
+        for mid, why in dropped:
+            print(f'[ens]  [skip] {mid}: {why}')
+    return members, dropped
+
+
 def discover_members(panel=DEFAULT_PANEL, seeds=None, include_released=True,
                      keep_failed=False, verbose=True):
     """[(member_id, {aa_set: ckpt}, {aa_set: epoch})], plus the dropped ones.
@@ -222,7 +341,7 @@ def discover_members(panel=DEFAULT_PANEL, seeds=None, include_released=True,
 
     if verbose:
         print(f'[ens]  panel {panel}, seeds {seeds}'
-              f'{", released included" if include_released else ", released excluded"}')
+              f'{", seed0 included" if include_released else ", seed0 excluded"}')
         for mid, _, epochs in members:
             ep = ', '.join(f'{aa}=' + ('packaged' if epochs[aa] is None else str(epochs[aa]))
                            for aa in AA_SETS)
@@ -269,7 +388,7 @@ def pickle_spellings(hlas, th, input_dir=INPUT_DIR):
     ablation_scoring builds the pickle name straight from the allele it is
     given, so the spelling is resolved here and the resolved one is handed to
     it -- otherwise a bare-number allele would silently be left out of the
-    ensemble while the released run scored it.
+    ensemble while the packaged run scored it.
     """
     import ablation_scoring as ab
 
@@ -333,8 +452,8 @@ def score_members(members, tables, batch_size=256, input_dir=INPUT_DIR):
     return out
 
 
-def write_parquets(scores, tables, out_dir=OUTPUT_DIR):
-    """One <HLA>_epitope_test_ensemble.parquet per allele. -> (n_written, members)."""
+def write_parquets(scores, tables, out_dir=OUTPUT_DIR, arm=ARM_AUGMENTED):
+    """One ensemble parquet per allele, named for the arm. -> (n_written, members)."""
     members = sorted({m for per in scores.values() for m in per})
     # Both sides or nothing: the score is a geometric mean of the pair, so a
     # member scored on only one aa_set is dropped rather than half-used.
@@ -363,7 +482,7 @@ def write_parquets(scores, tables, out_dir=OUTPUT_DIR):
         # Written under the stripped spelling, as every other parquet in the
         # package is, which is how the evaluation looks them up.
         key = hla[5:] if hla.startswith('DRB1_') else hla
-        path = os.path.join(out_dir, PARQUET_NAME.format(hla=key))
+        path = os.path.join(out_dir, parquet_name(arm).format(hla=key))
         df.to_parquet(path, index=False)
         n_written += 1
         got = sorted({c.split(SEP)[0] for c in frame})
@@ -378,11 +497,15 @@ def write_parquets(scores, tables, out_dir=OUTPUT_DIR):
 # =====================================================================================
 #   4) What the consumers call
 # =====================================================================================
-def load_members(hla, ensemble_dir=OUTPUT_DIR):
-    """The member frame for one allele, indexed by AA, or None if there is none."""
+def load_members(hla, ensemble_dir=OUTPUT_DIR, arm=ARM_AUGMENTED):
+    """The member frame for one allele, indexed by AA, or None if there is none.
+
+    `arm` picks which ensemble parquet is read, so a consumer always gets the
+    arm it asked for rather than whichever pass ran last.
+    """
     keys = ([hla[5:]] if hla.startswith('DRB1_') else []) + [hla]
     for key in keys:
-        path = os.path.join(ensemble_dir, PARQUET_NAME.format(hla=key))
+        path = os.path.join(ensemble_dir, parquet_name(arm).format(hla=key))
         if os.path.exists(path):
             break
     else:
@@ -473,9 +596,9 @@ def combine(peptides, member_df, combine_how='arith', members=None):
 #   5) Self-check against test_mhciifold_gnn.py's own parquet
 # =====================================================================================
 def self_check(hla=None, out_dir=OUTPUT_DIR, batch_size=256):
-    """Rescore the released member here and diff it against the released parquet.
+    """Rescore seed0 here and diff it against the packaged parquet.
 
-    This module reaches the released weights through
+    This module reaches the packaged weights through
     ablation_scoring.build_graphs, while test_mhciifold_gnn.py has its own
     feature builder. For the baseline configuration the two should produce
     identical node and edge tables; this is what proves it on real data.
@@ -534,7 +657,7 @@ def self_check(hla=None, out_dir=OUTPUT_DIR, batch_size=256):
         only_mine, only_ref = len(mine.index.difference(ref.index)), len(ref.index.difference(mine.index))
         if only_mine or only_ref:
             print(f'[check] {aa_set}: {only_mine} peptide(s) only here, '
-                  f'{only_ref} only in the released parquet '
+                  f'{only_ref} only in the packaged parquet '
                   f'(the two take their peptide list from different files)')
     print('\nMATCH' if worst < 1e-5 else
           '\nMISMATCH -- the two feature builders disagree; do NOT trust a table yet')
@@ -547,12 +670,23 @@ def self_check(hla=None, out_dir=OUTPUT_DIR, batch_size=256):
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--arm', default=ARM_AUGMENTED, choices=ARMS,
+                   help=f'which weights to ensemble. {ARM_AUGMENTED} (default): '
+                        f'the packaged pair plus the learning-curve seeds of '
+                        f'--panel. {ARM_PEPSEQ_ONLY}: the runs under '
+                        f'PEPSEQ_ONLY_WEIGHTS_DIR, trained on the 14 PepSeq '
+                        f'alleles alone. The scoring is identical either way; '
+                        f'only the checkpoints and the output name differ.')
+    p.add_argument('--weights-dir', default=None,
+                   help=f'the PepSeq-only run folders (--arm {ARM_PEPSEQ_ONLY} '
+                        f'only). Default: $PEPSEQ_ONLY_WEIGHTS_DIR.')
     p.add_argument('--panel', type=int, default=DEFAULT_PANEL,
                    help=f'learning-curve panel to take the seeds from (default {DEFAULT_PANEL})')
     p.add_argument('--seeds', default=None,
                    help='comma-separated seeds (default: every seed of the panel '
                         'whose training did not collapse)')
-    p.add_argument('--no-released', action='store_true',
+    p.add_argument('--no-seed0', '--no-released', dest='no_released',
+                   action='store_true',
                    help='leave the packaged model pair out, for an ensemble of '
                         'one training panel only')
     p.add_argument('--keep-failed', action='store_true',
@@ -566,32 +700,48 @@ def main():
                    help='permit an ensemble of one member (debugging; the '
                         'result is the single-model score)')
     p.add_argument('--self-check', action='store_true',
-                   help='rescore the released member and diff it against the '
-                        'released parquet, then exit')
+                   help='rescore seed0 and diff it against the packaged '
+                        'parquet, then exit')
     p.add_argument('--hla', default=None, help='allele for --self-check')
     args = p.parse_args()
 
     if args.self_check:
+        if args.arm != ARM_AUGMENTED:
+            # The check diffs the packaged pair against the parquet
+            # test_mhciifold_gnn.py wrote with its own builder. That compares
+            # the two FEATURE BUILDERS, which are the same code for every arm,
+            # and the PepSeq-only arm has no packaged pair to diff. Running it
+            # once on the augmented arm therefore covers both.
+            print(f'[check] nothing to check for --arm {args.arm}: the builder '
+                  f'check is arm-independent and runs on {ARM_AUGMENTED}')
+            raise SystemExit(0)
         worst = self_check(args.hla, args.out_dir, args.batch_size)
         raise SystemExit(0 if worst < 1e-5 else 1)
 
     seeds = ([int(s) for s in args.seeds.split(',') if s.strip()]
              if args.seeds else None)
-    members, dropped = discover_members(args.panel, seeds,
-                                        include_released=not args.no_released,
-                                        keep_failed=args.keep_failed)
+    if args.arm == ARM_PEPSEQ_ONLY:
+        members, dropped = discover_pepseq_members(args.weights_dir, seeds)
+    else:
+        members, dropped = discover_members(args.panel, seeds,
+                                            include_released=not args.no_released,
+                                            keep_failed=args.keep_failed)
     if not members:
         raise SystemExit('no usable ensemble member; nothing to score')
     if len(members) < 2 and not args.allow_single:
         # Asking for an ensemble and silently getting one member would produce
         # the single-model table under an ensemble heading, after hours of
         # scoring. Fail here instead, where the reason is still visible.
+        where = (f'{args.weights_dir or PEPSEQ_ONLY_WEIGHTS_DIR} holds the '
+                 f'pepseq_only_<aa_set>_seed<seed> run folders'
+                 if args.arm == ARM_PEPSEQ_ONLY else
+                 f'input_data/learning_curve/gnn_results/ holds the panel '
+                 f'{args.panel} run folders')
         raise SystemExit(
             f'only {len(members)} member resolved ({members[0][0]}), so this '
             f'would be the single-model run under an ensemble label. Check that '
-            f'input_data/learning_curve/gnn_results/ holds the panel '
-            f'{args.panel} run folders, or pass --allow-single if one member '
-            f'is really what you want.')
+            f'{where}, or pass --allow-single if one member is really what you '
+            f'want.')
 
     tables = load_test_tables(args.out_dir)
     if not tables:
@@ -599,7 +749,7 @@ def main():
     print(f'[ens]  {len(tables)} allele table(s)', flush=True)
 
     scores = score_members(members, tables, batch_size=args.batch_size)
-    n_written, complete = write_parquets(scores, tables, args.out_dir)
+    n_written, complete = write_parquets(scores, tables, args.out_dir, args.arm)
     print(f'[ens]  {n_written} allele parquet(s) written, '
           f'{len(complete)} member(s): {", ".join(complete)}')
     if dropped:

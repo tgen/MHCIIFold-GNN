@@ -41,7 +41,7 @@ the run.
                                       [--n-boot N] [--n-perm N] [--step S]
                                       [--ensemble [--ensemble-panel 34]
                                                   [--ensemble-seeds 10,20,30,40]
-                                                  [--ensemble-no-released]
+                                                  [--ensemble-no-seed0]
                                                   [--combine arith|geo]]
 
 --keep-temp leaves the sandbox in place and prints where, for debugging.
@@ -49,7 +49,7 @@ the run.
 AVERAGING SEVERAL MODEL PAIRS  (--ensemble)
 -------------------------------------------
 By default every MHCIIFold-GNN number comes from the one packaged model pair,
-so the result rests on whichever pair happened to be released -- and Table S12
+so the result rests on whichever pair happened to be packaged -- and Table S12
 shows how much a retrain moves the answer. --ensemble instead scores the test
 set with SEVERAL pairs and averages them:
 
@@ -152,7 +152,15 @@ parser.add_argument('--ensemble-panel', type=int, default=34,
 parser.add_argument('--ensemble-seeds', default=None,
                     help='comma-separated seeds (default: every seed of that '
                          'panel whose training did not collapse)')
-parser.add_argument('--ensemble-no-released', action='store_true',
+parser.add_argument('--pepseq-only', action='store_true',
+                    help='ALSO score the PepSeq-only arm and print Tables S4, '
+                         'S5 and S6 with both training regimes. Needs the '
+                         'weights train_pepseq_only.py writes under '
+                         'pepseq_only_model_weights/. Implies --ensemble; the '
+                         'augmented arm is unaffected and still drives S8, S9, '
+                         'S10, S11 and S12.')
+parser.add_argument('--ensemble-no-seed0', '--ensemble-no-released',
+                    dest='ensemble_no_released', action='store_true',
                     help='leave the packaged pair out, for an ensemble drawn '
                          'from one training panel only')
 parser.add_argument('--combine', default='arith', choices=('arith', 'geo'),
@@ -178,12 +186,18 @@ parser.add_argument('--s12-seeds-per-panel', type=int, default=None,
                          'count at every panel.')
 parser.add_argument('--skip-builder-check', action='store_true',
                     help='skip the one-allele check that the ensemble and the '
-                         'released scorer build identical graphs')
+                         'packaged scorer build identical graphs')
 parser.add_argument('--strict', action='store_true',
                     help="rank with < instead of <=: a tied decoy no longer "
                          "counts against the epitope, and the epitope no longer "
                          "counts itself")
 args = parser.parse_args()
+
+# --pepseq-only is a second ENSEMBLE pass, so it cannot be asked for without
+# one. Turning --ensemble on here rather than erroring keeps the common case
+# to a single flag.
+if args.pepseq_only:
+    args.ensemble = True
 
 
 def need(path, what):
@@ -268,6 +282,22 @@ for script in ('test_mhciifold_gnn.py', 'evaluate_on_test_set.py',
     if os.path.exists(src):
         os.symlink(src, os.path.join(tmp, script))
 
+# ensemble_scoring.py resolves the PepSeq-only weights next to itself, so the
+# directory is linked into the sandbox exactly as input_data is.
+PEPSEQ_WEIGHTS = os.environ.get(
+    'PEPSEQ_ONLY_WEIGHTS_DIR',
+    os.path.join(SCRIPT_DIR, 'pepseq_only_model_weights'))
+if os.path.isdir(PEPSEQ_WEIGHTS):
+    os.symlink(PEPSEQ_WEIGHTS, os.path.join(tmp, 'pepseq_only_model_weights'))
+    print(f'pepseq  : {PEPSEQ_WEIGHTS}')
+elif args.pepseq_only:
+    shutil.rmtree(tmp, ignore_errors=True)
+    raise SystemExit(
+        f'--pepseq-only needs the PepSeq-only weights, and there is no '
+        f'directory at\n  {PEPSEQ_WEIGHTS}\n'
+        f'Train them with train_pepseq_only.py, or set '
+        f'PEPSEQ_ONLY_WEIGHTS_DIR.')
+
 
 def run(label, argv, fatal=True):
     """Run one step in the sandbox.
@@ -301,7 +331,7 @@ try:
     # scores every member -- packaged pair included, so one code path produces
     # all of them -- and writes one parquet per allele holding their raw
     # scores. Fatal: with --ensemble there is no table to print without it.
-    # The ensemble reaches the released weights through
+    # The ensemble reaches the packaged weights through
     # ablation_scoring.build_graphs, while step 2 above used
     # test_mhciifold_gnn.py's own feature builder. For the baseline
     # configuration the two should produce identical graphs; this confirms it
@@ -318,7 +348,7 @@ try:
         if args.ensemble_seeds:
             ens_argv += ['--seeds', args.ensemble_seeds]
         if args.ensemble_no_released:
-            ens_argv.append('--no-released')
+            ens_argv.append('--no-seed0')
         run(f'ensemble scoring: panel {args.ensemble_panel}', ens_argv)
 
     # --------------------------------------------------------------- 3) evaluate
@@ -388,6 +418,30 @@ try:
             run(label, argv, fatal=False)
         if args.skip_s11_s12:
             print('\nS11 and S12 skipped (--skip-s11-s12); they run as an array')
+
+    # --------------------------------------------- 3c) the PepSeq-only arm
+    # A second ensemble pass over the same tables and the same graphs, with the
+    # weights trained on the 14 PepSeq alleles alone. Every output it writes
+    # carries a _pepseq_only suffix, so nothing the augmented arm produced --
+    # the parquets S12 reads, the pickle S10 reads, S8's and S9's CSVs -- is
+    # touched. S8, S9, S11 and S12 are reported for the augmented arm only, so
+    # the bootstrap and the permutation test are skipped here.
+    if args.pepseq_only:
+        run('PepSeq-only: ensemble scoring',
+            [os.path.join(tmp, 'ensemble_scoring.py'), '--arm', 'pepseq_only'])
+        run('PepSeq-only: evaluating',
+            [os.path.join(tmp, 'evaluate_on_test_set.py'),
+             '--ensemble', '--arm', 'pepseq_only',
+             '--combine', args.combine,
+             '--ensemble-level', args.ensemble_level]
+            + (['--strict'] if args.strict else []))
+        if not args.skip_analyses:
+            run('PepSeq-only: Wilcoxon and SD (for Tables S5 and S6)',
+                [os.path.join(tmp, 'bootstrap_wilcoxon_from_csv.py'),
+                 '--seed', str(args.seed), '--skip-boot', '--skip-perm',
+                 '--ensemble', '--arm', 'pepseq_only',
+                 '--combine', args.combine,
+                 '--ensemble-level', args.ensemble_level], fatal=False)
 
     # ------------------------------------------------- 4) the per-subset summary
     # The pickle this run wrote, when it is there. Falling back to whatever
@@ -462,8 +516,74 @@ try:
         print(f'{r["Alleles"]:<10} {r["Model"]:<{w}} {r["alleles"]:>8} {r["n"]:>6} '
               f'{r["mean"]:>9.3f} {r["ci_lower"]:>9.3f} {r["ci_upper"]:>9.3f}')
     print('-' * (10 + w + 36))
-    print('Higher is better. Each epitope is ranked within its own decoy group; '
-          'the value is 1 - that rank fraction.')
+
+    # ------------------------------------- 5) Tables S4, S5, S6 across arms
+    # The only three tables with a training-regime axis. Built here because
+    # they are the only place two runs of the pipeline have to meet.
+    if args.pepseq_only:
+        import manuscript_tables as mt
+
+        def _summary_of(pkl):
+            if not os.path.exists(pkl):
+                print(f'[warn] {os.path.basename(pkl)} not found; '
+                      f'the PepSeq-only rows will be missing')
+                return None
+            with open(pkl, 'rb') as fh:
+                pay = pickle.load(fh)
+            e = pay['everything'].copy()
+            e['Label'] = e['Label'].astype(str).str.strip()
+            drb1 = e['Label'].str.contains('DRB1', na=False)
+            out = []
+            for sub in SUBSETS:
+                d = e[drb1] if sub == 'DRB1' else e[~drb1] if sub == 'non-DRB1' else e
+                for m in [m for m in MODEL_ORDER if m in set(e['df'])]:
+                    mean, lo, hi, nn = mean_ci(d.loc[d['df'] == m, 'Ratio'])
+                    out.append({'Alleles': sub, 'Model': m, 'mean': mean,
+                                'ci_lower': lo, 'ci_upper': hi, 'n': nn})
+            return pd.DataFrame(out)
+
+        def _read(name):
+            path = os.path.join(sandbox_out, name)
+            if not os.path.exists(path):
+                print(f'[warn] {name} not found')
+                return None
+            return pd.read_csv(path)
+
+        pepseq_pkl = os.path.join(
+            sandbox_out, 'test_14_pepseq_hlas_fixed',
+            f'test_results_nhlas32_seed3{_ENS_SUFFIX}_pepseq_only.pkl')
+        summaries = {'augmented': summary,
+                     'pepseq_only': _summary_of(pepseq_pkl)}
+
+        wil = {'augmented': _read('wilcoxon_permutation_from_csv.csv'),
+               'pepseq_only': _read('wilcoxon_permutation_from_csv_pepseq_only.csv')}
+        std = {}
+        for arm, name in (('augmented', 'auc_std_from_csv.csv'),
+                          ('pepseq_only', 'auc_std_from_csv_pepseq_only.csv')):
+            path = os.path.join(sandbox_out, name)
+            std[arm] = pd.read_csv(path, index_col=0) if os.path.exists(path) else None
+
+        print(mt.banner('S4', 'Mean AUC (95% CI) across prediction methods'))
+        print(mt.table_s4(summaries))
+
+        print(mt.banner('S5', 'Paired two-tailed Wilcoxon signed-rank test '
+                              'p-values'))
+        print(mt.table_s5(wil))
+
+        print(mt.banner('S6', 'Standard deviation of epitope-level AUC values'))
+        print(mt.table_s6(std))
+
+        # NetMHCIIpan and FCM never see a GNN weight, so their cells must be
+        # the same in both arms. A difference means the arms read each other's
+        # files, which would silently corrupt every number above.
+        looks = {a: {(mt.display(r['Model']), mt.subset_display(r['Alleles'])):
+                     r['mean'] for _, r in df.iterrows()}
+                 for a, df in summaries.items() if df is not None}
+        complaints = mt.check_arms(looks, 'Table S4 mean')
+        if complaints:
+            print('\n[ARM CHECK] cells that must match between arms do NOT:')
+            for c in complaints:
+                print(f'  {c}')
 
 finally:
     if args.work_dir:
