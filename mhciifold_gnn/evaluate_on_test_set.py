@@ -44,7 +44,7 @@ COMMAND LINE
 
     --ensemble            take the MHCIIFold-GNN score as the mean over the
                           model pairs ensemble_scoring.py scored, instead of
-                          the single released pair. The per-allele parquet it
+                          the single packaged pair. The per-allele parquet it
                           wrote holds every member's RAW scores, and each
                           member is rank-normalised and reduced to its own
                           sqrt(aware * agnostic) HERE, on this script's own
@@ -116,7 +116,7 @@ def _pop_flag(flag):
     return False
 
 
-# Default: score from the released models' parquets. --epochs switches to the
+# Default: score from the packaged models' parquets. --epochs switches to the
 # per-epoch parquets of a retrained model.
 EPOCH_MODE = _pop_flag('--epochs')
 
@@ -128,7 +128,7 @@ EPOCH_MODE = _pop_flag('--epochs')
 # Pass --strict to use <.
 STRICT_LT = _pop_flag('--strict')
 
-# Score with an ENSEMBLE of model pairs instead of the single released pair.
+# Score with an ENSEMBLE of model pairs instead of the single packaged pair.
 # ensemble_scoring.py writes one parquet per allele holding every member's RAW
 # scores; ens.combine() rank-normalises and averages them on THIS script's own
 # table, after the DRB1_1503 restriction below, so every member shares the rank
@@ -136,6 +136,12 @@ STRICT_LT = _pop_flag('--strict')
 # single-model numbers stay exactly reproducible.
 ENSEMBLE = _pop_flag('--ensemble')
 ENSEMBLE_DIR = _pop_flag_value('--ensemble-dir', None)
+# Which set of weights the ensemble came from. 'augmented' (default) is the
+# packaged pair plus the learning-curve seeds; 'pepseq_only' is the arm trained
+# on the 14 PepSeq alleles alone. The scoring, the ranking and the metric are
+# identical -- the arm only picks which ensemble parquet is read and what this
+# run's pickle is called, so the two arms never overwrite each other.
+ENSEMBLE_ARM = _pop_flag_value('--arm', 'augmented')
 ENSEMBLE_COMBINE = _pop_flag_value('--combine', 'arith')
 # WHERE the averaging happens, which is a different estimator, not a detail:
 #   score   average the members into one score, then compute one frank ratio
@@ -156,8 +162,13 @@ if ENSEMBLE_COMBINE not in ('arith', 'geo'):
 if ENSEMBLE:
     sys.path.insert(0, SCRIPT_DIR)
     import ensemble_scoring as ens
+    if ENSEMBLE_ARM not in ens.ARMS:
+        raise SystemExit(f'--arm must be one of {", ".join(ens.ARMS)}, '
+                         f'got {ENSEMBLE_ARM!r}')
     if ENSEMBLE_DIR is None:
         ENSEMBLE_DIR = OUTPUT_DIR
+elif ENSEMBLE_ARM != 'augmented':
+    raise SystemExit('--arm only applies with --ensemble')
 
 
 N_HLAS = int(_pop_flag_value('--n-hlas', 32))
@@ -182,6 +193,10 @@ os.makedirs(OUT_DIR, exist_ok=True)
 # valid. run_test_set_end_to_end.py builds the same name to point S10 at.
 _ENS_SUFFIX = ('' if not ENSEMBLE else
                '_ens' if ENSEMBLE_LEVEL == 'score' else '_ensmetric')
+# The arm goes in the name too. Without it a PepSeq-only pass would overwrite
+# the augmented pickle that S8, S9 and S10 read.
+if ENSEMBLE and ENSEMBLE_ARM != 'augmented':
+    _ENS_SUFFIX += f'_{ENSEMBLE_ARM}'
 OUT_PKL = os.path.join(
     OUT_DIR, f'test_results_nhlas{N_HLAS}_seed{MODEL_SEED}{_ENS_SUFFIX}.pkl')
 
@@ -390,7 +405,7 @@ def mean_ci(series, confidence=0.95):
 if not EPOCH_MODE:
     if EPOCH_ALL_AA is not None or EPOCH_ONLY_HLA_AA is not None:
         raise ValueError('--epoch-all-aa / --epoch-only-hla-aa need --epochs')
-    source = 'released weights'
+    source = 'packaged weights (seed0)'
 else:
     if (EPOCH_ALL_AA is None) != (EPOCH_ONLY_HLA_AA is None):
         raise ValueError('give both --epoch-all-aa and --epoch-only-hla-aa, or neither')
@@ -492,7 +507,7 @@ for HLA in test_sqq:
 
     member_df, new_all, new_only = None, None, None
     if ENSEMBLE:
-        member_df = ens.load_members(HLA, ENSEMBLE_DIR)
+        member_df = ens.load_members(HLA, ENSEMBLE_DIR, arm=ENSEMBLE_ARM)
         if member_df is None:
             missing.append((HLA, 'ensemble parquet', ''))
             continue
@@ -651,6 +666,7 @@ payload = {
     'missing':         missing,
     'model_label': GNN_LABEL,
     'ensemble':        ENSEMBLE,
+    'arm':             ENSEMBLE_ARM if ENSEMBLE else None,
     'ensemble_combine': ENSEMBLE_COMBINE if ENSEMBLE else None,
     'ensemble_level':  ENSEMBLE_LEVEL if ENSEMBLE else None,
     'members':         members_used,

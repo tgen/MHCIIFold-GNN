@@ -10,7 +10,9 @@ than in either of them.
 FIXED_PEPSEQ_HLAS = 14
 FULL_DP_DQ_N = 999
 
-GNN_PANELS = [15, 17, 20, 24, 34]
+# The 17-HLA panel is not here: every one of its five seeds collapsed, so it
+# was never reported and its weights are not part of this release.
+GNN_PANELS = [15, 20, 24, 34]
 GNN_SEEDS = [10, 20, 30, 40, 50]
 AA_SETS = ('all_aa', 'only_HLA_aa')
 
@@ -19,7 +21,6 @@ AA_SETS = ('all_aa', 'only_HLA_aa')
 # the two aa sets, so one bad side spoils the pair and both are dropped.
 FAILED_RUNS = {
     (15, 30),
-    (17, 10), (17, 20), (17, 30), (17, 40), (17, 50),
     (24, 30), (24, 40),
     (34, 50),
 }

@@ -2,7 +2,7 @@
 
 Two sweeps, reported side by side on the held-out test set.
 
-  MHCIIFold-GNN        trained on panels of 15, 17, 20, 24 and 34 HLAs, five
+  MHCIIFold-GNN        trained on panels of 15, 20, 24 and 34 HLAs, five
                        seeds each (10, 20, 30, 40, 50).
 
   NetMHCIIpan-rebuilt  a NetMHCIIpan model retrained on each panel. It has no
@@ -69,8 +69,7 @@ WHAT IT WRITES
 
 USAGE
 -----
-    python learning_curve_summary.py [--gnn-val-dir DIR] [--nmp-root DIR]
-                                     [--gnn-results DIR] [--subset SUB]
+    python learning_curve_summary.py [--subset SUB]
                                      [--keep-failed] [--skip-gnn] [--skip-nmp]
 
 NOTE ON PATHS: the sweeps live outside the repo, so their roots are arguments.
@@ -98,10 +97,6 @@ OUTPUT_DIR = os.path.join(SCRIPT_DIR, 'output_data')
 
 # The learning-curve sweeps stay where they were produced: they are too large
 # to ship in input_data/. Each is overridable on the command line.
-GNN_VAL_DIR = ('/tgen_labs/lahouel/alphafold3/for_the_learning_curve/'
-               'validation_14_pepseq_hlas_fixed')
-NMP_ROOT = '/tgen_labs/lahouel/alphafold3/netmhciipan_rebuilt'
-GNN_RESULTS = '/tgen_labs/tomasetti/PepSeq/mete/GNN_results'
 
 VERSION = 'baseline'
 GNN_LABEL = 'MHCIIFold-GNN-new'
@@ -131,16 +126,6 @@ SELECTION_SUBSET = 'DRB1'
 # =====================================================================================
 parser = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('--gnn-val-dir', default=GNN_VAL_DIR,
-                    help='unused: the GNN epoch now comes from the shipped '
-                         'checkpoint filename, not a validation sweep')
-parser.add_argument('--nmp-root', default=NMP_ROOT,
-                    help='unused: the NetMHCIIpan-rebuilt sweep now scores from '
-                         'the checkpoints shipped in '
-                         'input_data/learning_curve/netmhciipan_rebuilt/')
-parser.add_argument('--gnn-results', default=GNN_RESULTS,
-                    help='unused: the GNN sweep now scores from the checkpoints '
-                         'shipped in input_data/learning_curve/gnn_results/')
 parser.add_argument('--scores-dir', default=None,
                     help='read scores from this cache instead of loading models; '
                          'score_unit.py fills it, one file per sweep unit. A unit '
@@ -162,6 +147,13 @@ parser.add_argument('--gnn-seeds-per-panel', type=int, default=None,
                          'ensembles all of its own surviving seeds. Set it only '
                          'to force the same number of seeds at every panel (the '
                          'lowest-numbered ones); panels with fewer are skipped.')
+parser.add_argument('--no-seed0-in-curve', '--no-released-in-curve',
+                    dest='no_released_in_curve', action='store_true',
+                    help='drop seed0 (the packaged pair) from the 34-HLA point '
+                         'of the '
+                         'score-level GNN curve. By default it is included, so '
+                         'that point ensembles exactly the members the main '
+                         '--ensemble run uses and the two agree.')
 parser.add_argument('--skip-nmp', action='store_true', help='skip the NetMHCIIpan sweep')
 args = parser.parse_args()
 
@@ -437,6 +429,49 @@ def gnn_scores(aa_set, n_hlas, seed):
     return _GNN_CACHE.get((aa_set, n_hlas, seed), (None, 'run not in the sweep'))
 
 
+# The packaged pair is a model of the 34-allele panel (seed 3), trained on the
+# same data as that panel's sweep seeds. It is not a sweep run, so it has no run
+# folder and cannot come through gnn_scores(); its scores are read from the
+# parquets test_mhciifold_gnn.py wrote instead. Including it at this panel makes
+# the last point of the score-level curve ensemble the same five members as the
+# main --ensemble run, so Table S12's final GNN cell and the headline agree.
+RELEASED_PANEL = 34
+RELEASED_ID = 'seed0'          # the packaged pair, labelled as a seed
+_RELEASED_CACHE = {}
+
+
+def released_scores(aa_set, hla):
+    """AA -> GeoMean for the packaged pair on one allele, or None if absent."""
+    key = (aa_set, hla)
+    if key in _RELEASED_CACHE:
+        return _RELEASED_CACHE[key]
+    hqq = hla[5:] if hla.startswith('DRB1_') else hla
+    path = os.path.join(OUTPUT_DIR,
+                        f'{hqq}_epitope_test_released_{aa_set}.parquet')
+    out = None
+    if os.path.exists(path):
+        df = pd.read_parquet(path)[['AA', 'GeoMean']]
+        df['AA'] = df['AA'].astype(str).str.strip()
+        out = df.drop_duplicates(subset='AA', keep='first').set_index('AA')['GeoMean']
+    _RELEASED_CACHE[key] = out
+    return out
+
+
+def released_score_column(hla, a):
+    """The packaged pair's score on one allele's table, as a seed's would be."""
+    g_all = released_scores('all_aa', hla)
+    g_only = released_scores('only_HLA_aa', hla)
+    if g_all is None or g_only is None:
+        return None
+    return (rank_normalise(a['AA'].map(g_all))
+            * rank_normalise(a['AA'].map(g_only))) ** (1 / 2)
+
+
+def member_order(members):
+    """Seeds ascending, then seed0, so mixed sets stay sortable."""
+    return sorted(members, key=lambda m: (m == RELEASED_ID, str(m)))
+
+
 def panel_seeds(n_hlas, best):
     """The seeds of one panel that are usable and have a run folder.
 
@@ -500,6 +535,10 @@ def run_gnn_score_level(sub_name, best):
                 col = gnn_score_column(hla, a, n_hlas, seed)
                 if col is not None:
                     cols[seed] = col
+            if n_hlas == RELEASED_PANEL and not args.no_released_in_curve:
+                col = released_score_column(hla, a)
+                if col is not None:
+                    cols[RELEASED_ID] = col
             if not cols:
                 continue
             used_seeds |= set(cols)
@@ -519,11 +558,11 @@ def run_gnn_score_level(sub_name, best):
         # seed=-1 marks an ensembled row, so the per-seed CSV stays readable.
         rows.append({'subset': sub_name, 'n_hlas': n_hlas, 'seed': -1,
                      'n_members': len(used_seeds),
-                     'members': ','.join(str(s) for s in sorted(used_seeds)),
+                     'members': ','.join(str(s) for s in member_order(used_seeds)),
                      'n_alleles': n_hla_ok, 'n_epitopes': n,
                      'mean': m, 'ci_lower': lo, 'ci_upper': hi})
         print(f'   [gnn] {sub_name:9s} panel={n_hlas:3d} ENSEMBLE of '
-              f'{len(used_seeds)} seed(s) {sorted(used_seeds)} '
+              f'{len(used_seeds)} member(s) {member_order(used_seeds)} '
               f'n={n:4d} mean={m:.6f}', flush=True)
     return rows
 

@@ -2,5 +2,9 @@
 .Rhistory
 /mhciifold_gnn/input_data/
 /mhciifold_gnn/output_data/
+/mhciifold_gnn/training_data/
+/mhciifold_gnn/pepseq_only_model_weights/
 /mhciifold_gnn/mhciifold_gnn_input.tar.gz
-mhciifold_gnn/mhciifold_gnn_output.tar.gz
+/mhciifold_gnn/mhciifold_gnn_output.tar.gz
+/mhciifold_gnn/mhciifold_gnn_pepseq_model_weights.tar.gz
+/mhciifold_gnn/mhciifold_gnn_training_data.tar.gz
